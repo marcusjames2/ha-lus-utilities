@@ -22,6 +22,15 @@ RECALCULATE_LOOKBACK = timedelta(days=31)
 # A recalculation date before any LUS smart-meter data: recomputes every stored cost.
 RECALCULATE_ALL = date(2000, 1, 1)
 
+# Options: replace entered rates with the ones LUS publishes on lus.org, and
+# which residential schedules to read ("in_city" or "non_city").
+CONF_USE_PUBLISHED_RATES = "use_published_rates"
+CONF_PUBLISHED_AREA = "published_rates_area"
+DEFAULT_PUBLISHED_AREA = "in_city"
+
+# How often to check lus.org for newly published rates.
+PUBLISHED_REFRESH = timedelta(days=1)
+
 # How long after a winter's last bill to wait for reads covering every winter
 # bill before settling for the bills that are covered.
 WINTER_SETTLE = timedelta(days=7)

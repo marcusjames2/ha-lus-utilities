@@ -497,3 +497,147 @@ async def test_flow_keeps_the_earliest_pending_recalculation():
     defaults = {k.schema: k.default() for k in form["data_schema"].schema}
     result = await flow.async_step_rates(defaults)
     assert result["data"]["recalculate_from"] == "2026-08-23"
+
+
+# --- Published rates -----------------------------------------------------------
+
+from custom_components.lus.published import (  # noqa: E402
+    PublishedRate,
+    PublishedRates,
+    PublishedRatesError,
+)
+
+
+class FakeStore:
+    def __init__(self, data=None) -> None:
+        self.data = data
+        self.saved = []
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.saved.append(data)
+
+
+def with_published(c, monkeypatch, read, store=None, area="in_city"):
+    """Turn published rates on, with lus.org answering `read` (or raising it)."""
+    c.config_entry.options.update(use_published_rates=True, published_rates_area=area)
+    c._published = PublishedRates()
+    c._published_store = store or FakeStore()
+    c._published_loaded = False
+    c._published_area = None
+    c._published_checked = None
+    calls = []
+
+    async def fetch(session, wanted, read_pdf):
+        calls.append(wanted)
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    monkeypatch.setattr(coord, "fetch_published_rates", fetch)
+    monkeypatch.setattr(coord, "async_create_clientsession", lambda hass: None)
+    return calls
+
+
+async def test_published_rates_recost_from_the_bill_they_first_apply_to(harness, monkeypatch):
+    reads = quarter_reads(datetime(2026, 10, 20, tzinfo=CDT), 4 * 24 * 3)
+    c, _ = update_harness(harness, reads)
+    # A schedule dated 9/1 first applies to the bill read on 9/23, from 8/21.
+    store = FakeStore()
+    calls = with_published(
+        c, monkeypatch, [PublishedRate("electric_energy_rate", 0.06, date(2026, 9, 1))], store
+    )
+    await c._async_update_data()
+
+    assert calls == ["in_city"]
+    assert any(stat_id == COST_ID and end == BILLS[0][0] for stat_id, _, end in harness.queries)
+    cost = next(stats for stat_id, stats in harness.added if stat_id == COST_ID)
+    noon = next(s for s in cost if s["start"] == datetime(2026, 10, 20, 12, tzinfo=CDT))
+    assert noon["state"] == pytest.approx(2.0 * (0.06 + 0.050) + 13.00 / (28 * 24))
+    assert store.saved[0]["area"] == "in_city"
+    assert store.saved[0]["rates"][0]["value"] == 0.06
+
+    # Within a day, lus.org isn't asked again.
+    await c._async_update_data()
+    assert calls == ["in_city"]
+
+
+async def test_failed_read_keeps_the_stored_published_rates(harness, monkeypatch, caplog):
+    reads = quarter_reads(datetime(2026, 10, 20, tzinfo=CDT), 4 * 24 * 3)
+    c, _ = update_harness(harness, reads)
+    stored = {
+        "area": "in_city",
+        "checked": "2026-01-01T00:00:00+00:00",
+        "rates": [{"field": "electric_energy_rate", "value": 0.06, "effective": "2026-09-01"}],
+    }
+    with_published(c, monkeypatch, PublishedRatesError("No energy charge found"), FakeStore(stored))
+    await c._async_update_data()
+
+    assert "keeping the last ones" in caplog.text
+    cost = next(stats for stat_id, stats in harness.added if stat_id == COST_ID)
+    noon = next(s for s in cost if s["start"] == datetime(2026, 10, 20, 12, tzinfo=CDT))
+    assert noon["state"] == pytest.approx(2.0 * (0.06 + 0.050) + 13.00 / (28 * 24))
+
+
+async def test_another_areas_stored_rates_are_dropped(harness, monkeypatch):
+    c, _ = update_harness(harness, [])
+    stored = {
+        "area": "in_city",
+        "checked": "2099-01-01T00:00:00+00:00",
+        "rates": [{"field": "electric_energy_rate", "value": 0.06, "effective": "2026-09-01"}],
+    }
+    calls = with_published(c, monkeypatch, [], FakeStore(stored), area="non_city")
+    await c._async_update_data()
+    assert calls == ["non_city"]
+    assert not c.published_rates
+
+
+async def test_published_rates_are_off_by_default(harness, monkeypatch):
+    c, _ = update_harness(harness, [])
+
+    async def fetch(*args):
+        raise AssertionError("lus.org was read")
+
+    monkeypatch.setattr(coord, "fetch_published_rates", fetch)
+    await c._async_update_data()
+
+
+async def test_flow_turns_published_rates_on_and_recosts_what_they_cover():
+    flow = make_flow({"rate_schedule": SCHEDULE.as_options()})
+    flow.runtime_data = SimpleNamespace(
+        published_rates=PublishedRates(
+            [PublishedRate("wastewater_rate", 0.00747, date(2024, 11, 1))]
+        )
+    )
+    form = await flow.async_step_init({"effective_from": "2026-10-23"})
+    defaults = {k.schema: k.default() for k in form["data_schema"].schema}
+    assert (defaults["use_published_rates"], defaults["published_rates_area"]) == (False, "in_city")
+
+    result = await flow.async_step_rates({**defaults, "use_published_rates": True})
+    assert result["data"]["use_published_rates"] is True
+    assert result["data"]["published_rates_area"] == "in_city"
+    assert result["data"]["recalculate_from"] == "2024-11-01"
+    # The switch isn't saved as a rate.
+    assert "use_published_rates" not in result["data"]["rate_schedule"][-1]
+
+
+async def test_flow_keeps_published_rates_settings_when_unchanged():
+    options = {
+        "rate_schedule": SCHEDULE.as_options(),
+        "use_published_rates": True,
+        "published_rates_area": "non_city",
+    }
+    flow = make_flow(options)
+    flow.runtime_data = SimpleNamespace(
+        published_rates=PublishedRates(
+            [PublishedRate("wastewater_rate", 0.00899, date(2024, 11, 1))]
+        )
+    )
+    form = await flow.async_step_init({"effective_from": "2026-10-23"})
+    defaults = {k.schema: k.default() for k in form["data_schema"].schema}
+    assert (defaults["use_published_rates"], defaults["published_rates_area"]) == (True, "non_city")
+    result = await flow.async_step_rates(defaults)
+    assert result["data"]["published_rates_area"] == "non_city"
+    assert result["data"]["recalculate_from"] == "2026-10-23"

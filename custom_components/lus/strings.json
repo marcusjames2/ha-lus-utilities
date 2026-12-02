@@ -53,7 +53,12 @@
           "wastewater_customer_charge": "Wastewater customer charge ($/month)",
           "wastewater_summer_months": "Summer billing months: tiered water and wastewater discount (e.g. 4,5,6,7,8,9,10,11)",
           "garbage_charge": "Garbage and environmental services ($/month)",
-          "billing_day": "Day of the month billing cycles start (0 = your bills' own dates, from the portal)"
+          "billing_day": "Day of the month billing cycles start (0 = your bills' own dates, from the portal)",
+          "use_published_rates": "Use the rates LUS publishes on lus.org",
+          "published_rates_area": "LUS rate schedules"
+        },
+        "data_description": {
+          "use_published_rates": "Reads the monthly fuel charge and the residential electric, water and wastewater schedules from lus.org once a day, and uses them instead of the values above that they cover. Each applies to bills whose meter reading is on or after its date. The tier-1 limit, state fee, summer months and garbage still come from this form."
         }
       }
     },
@@ -77,6 +82,14 @@
       },
       "winter_water_average": {
         "name": "Winter water average"
+      }
+    }
+  },
+  "selector": {
+    "published_rates_area": {
+      "options": {
+        "in_city": "Inside Lafayette city limits",
+        "non_city": "Outside city limits"
       }
     }
   }

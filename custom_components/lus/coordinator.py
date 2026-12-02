@@ -25,6 +25,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfEnergy, Unit
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
@@ -42,12 +43,22 @@ from .api import (
 )
 from .const import (
     CHUNK_DAYS,
+    CONF_PUBLISHED_AREA,
     CONF_RECALCULATE_FROM,
+    CONF_USE_PUBLISHED_RATES,
     DEFAULT_BACKFILL,
+    DEFAULT_PUBLISHED_AREA,
     DOMAIN,
+    PUBLISHED_REFRESH,
     RECALCULATE_LOOKBACK,
     UPDATE_INTERVAL,
     WINTER_SETTLE,
+)
+from .published import (
+    PublishedRates,
+    PublishedRatesError,
+    fetch_published_rates,
+    pdf_text,
 )
 from .cost import (
     SITE_TZ,
@@ -157,12 +168,24 @@ class LusCoordinator(DataUpdateCoordinator[LusData | None]):
         ] = {}
         # meter uuid -> end of the newest bill period seen in a completed update.
         self._bill_ends: dict[str, datetime] = {}
+        # Rates read from lus.org, kept across restarts with when they were read.
+        self._published = PublishedRates()
+        self._published_store: Store[dict] = Store(
+            hass, 1, f"{DOMAIN}_published_rates_{entry.entry_id}"
+        )
+        self._published_loaded = False
+        self._published_area: str | None = None
+        self._published_checked: datetime | None = None
         # The account's billing cycles as of the last update, for the options flow.
         self.cycles: BillingCycles | None = None
 
     async def _async_update_data(self) -> LusData | None:
         self._winter_results = {}
         rates = RateSchedule.from_options(self.config_entry.options)
+        published_changed: date | None = None
+        if self.config_entry.options.get(CONF_USE_PUBLISHED_RATES):
+            published_changed = await self._async_refresh_published()
+            rates = rates.with_published(self._published)
         # After rates change, costs from this point on are recomputed and
         # overwrite what's stored; earlier hours are left as they are.
         requested = self._recalculate_from()
@@ -188,6 +211,18 @@ class LusCoordinator(DataUpdateCoordinator[LusData | None]):
             account = next((m for m in billed if m.fuel_type == FUEL_ELECTRICITY), None)
             account = account or (billed[0] if billed else None)
             account_rates = meter_rates[account.uuid] if account else rates
+            if published_changed is not None:
+                # Every bill whose closing read is on or after the new rate's date
+                # is costed again, from the start of the first such bill.
+                day = datetime(
+                    published_changed.year,
+                    published_changed.month,
+                    published_changed.day,
+                    tzinfo=SITE_TZ,
+                )
+                for meter_schedule in meter_rates.values() or [rates]:
+                    start, _ = cycle_bounds(day, meter_schedule.cycles)
+                    recalculate_from = min(recalculate_from or start, start)
 
             total_id = total_cost_statistic_id(self.client.account_id)
             total_last = await self._async_last(total_id, recalculate_from)
@@ -255,6 +290,53 @@ class LusCoordinator(DataUpdateCoordinator[LusData | None]):
             return rates.with_bill_cycles(cycles), end, None
         closed_start, _ = cycles.bounds(end - timedelta(seconds=1))
         return rates.with_bill_cycles(cycles), end, closed_start
+
+    async def _async_refresh_published(self) -> date | None:
+        """Read lus.org's schedules if a day has passed; the earliest changed date.
+
+        A failure keeps the rates already read and logs a warning, so costs
+        go on using the last published values (or the entered ones).
+        """
+        area = self.config_entry.options.get(CONF_PUBLISHED_AREA, DEFAULT_PUBLISHED_AREA)
+        if not self._published_loaded:
+            stored = await self._published_store.async_load() or {}
+            self._published_loaded = True
+            if stored.get("area") == area:
+                self._published = PublishedRates.from_list(stored.get("rates", []))
+                checked = stored.get("checked")
+                self._published_checked = dt_util.parse_datetime(checked) if checked else None
+            self._published_area = area
+        if area != self._published_area:
+            # Another area's rates don't apply; start again with this one's.
+            self._published = PublishedRates()
+            self._published_checked = None
+            self._published_area = area
+
+        now = dt_util.utcnow()
+        if self._published_checked and now - self._published_checked < PUBLISHED_REFRESH:
+            return None
+        try:
+            read = await fetch_published_rates(
+                async_create_clientsession(self.hass),
+                area,
+                lambda content: self.hass.async_add_executor_job(pdf_text, content),
+            )
+        except (PublishedRatesError, aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.warning("Could not read LUS's published rates; keeping the last ones: %s", err)
+            return None
+        changed = self._published.merge(read)
+        self._published_checked = now
+        await self._published_store.async_save(
+            {"area": area, "checked": now.isoformat(), "rates": self._published.as_list()}
+        )
+        if changed is not None:
+            _LOGGER.info("LUS published rates changed from %s", changed)
+        return changed
+
+    @property
+    def published_rates(self) -> PublishedRates:
+        """Rates read from lus.org so far, for the options flow."""
+        return self._published
 
     def _recalculate_from(self) -> datetime | None:
         value = self.config_entry.options.get(CONF_RECALCULATE_FROM)

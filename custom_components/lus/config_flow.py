@@ -20,6 +20,9 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     DateSelector,
     TextSelector,
     TextSelectorConfig,
@@ -29,7 +32,13 @@ from homeassistant.helpers.selector import (
 from .api import LusAuthError, LusClient, LusError
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_RECALCULATE_FROM, DOMAIN
+from .const import (
+    CONF_PUBLISHED_AREA,
+    CONF_RECALCULATE_FROM,
+    CONF_USE_PUBLISHED_RATES,
+    DEFAULT_PUBLISHED_AREA,
+    DOMAIN,
+)
 from .cost import SITE_TZ, BillingCycles, Rates, RateSchedule, cycle_bounds
 
 _LOGGER = logging.getLogger(__name__)
@@ -182,16 +191,33 @@ class LusOptionsFlow(OptionsFlowWithReload):
                 errors["wastewater_summer_months"] = "invalid_months"
             else:
                 user_input["wastewater_summer_months"] = months
+                use_published = bool(user_input.pop(CONF_USE_PUBLISHED_RATES, False))
+                area = user_input.pop(CONF_PUBLISHED_AREA, DEFAULT_PUBLISHED_AREA)
                 updated = schedule.with_rates(
                     self._effective_from, Rates.from_options(user_input)
                 )
                 recalculate_from = self._effective_from
-                pending = self.config_entry.options.get(CONF_RECALCULATE_FROM)
+                options = self.config_entry.options
+                if use_published != bool(options.get(CONF_USE_PUBLISHED_RATES)) or area != options.get(
+                    CONF_PUBLISHED_AREA, DEFAULT_PUBLISHED_AREA
+                ):
+                    # Published rates start or stop replacing entered ones from the
+                    # earliest date read so far. If none has been read yet, the
+                    # first read recalculates from what it finds.
+                    coordinator = getattr(self.config_entry, "runtime_data", None)
+                    earliest = getattr(
+                        getattr(coordinator, "published_rates", None), "earliest", None
+                    )
+                    if earliest is not None:
+                        recalculate_from = min(recalculate_from, earliest)
+                pending = options.get(CONF_RECALCULATE_FROM)
                 if pending:
                     recalculate_from = min(recalculate_from, date.fromisoformat(pending))
                 return self.async_create_entry(
                     data={
                         "rate_schedule": updated.as_options(),
+                        CONF_USE_PUBLISHED_RATES: use_published,
+                        CONF_PUBLISHED_AREA: area,
                         CONF_RECALCULATE_FROM: recalculate_from.isoformat(),
                     }
                 )
@@ -207,6 +233,25 @@ class LusOptionsFlow(OptionsFlowWithReload):
             else:
                 validator = vol.All(vol.Coerce(float), vol.Range(min=0))
             schema[vol.Required(key, default=value)] = validator
+        options = self.config_entry.options
+        schema[
+            vol.Required(
+                CONF_USE_PUBLISHED_RATES,
+                default=bool(options.get(CONF_USE_PUBLISHED_RATES, False)),
+            )
+        ] = bool
+        schema[
+            vol.Required(
+                CONF_PUBLISHED_AREA,
+                default=options.get(CONF_PUBLISHED_AREA, DEFAULT_PUBLISHED_AREA),
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=["in_city", "non_city"],
+                translation_key=CONF_PUBLISHED_AREA,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        )
         return self.async_show_form(
             step_id="rates",
             data_schema=self.add_suggested_values_to_schema(

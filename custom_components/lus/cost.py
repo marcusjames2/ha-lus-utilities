@@ -8,13 +8,14 @@ from __future__ import annotations
 import calendar
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import date, datetime, timedelta, timezone
 import math
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .api import HourlyUsage, next_hour, validate_bill_periods
+from .published import PublishedRates
 
 SITE_TZ = ZoneInfo("America/Chicago")
 
@@ -88,6 +89,7 @@ class RateSchedule:
         self,
         periods: Iterable[tuple[date | None, Rates]] = (),
         bill_cycles: BillingCycles | None = None,
+        published: PublishedRates | None = None,
     ) -> None:
         periods = sorted(periods, key=lambda p: p[0] or date.min)
         self._periods: list[tuple[date | None, Rates]] = periods or [(None, Rates())]
@@ -96,6 +98,9 @@ class RateSchedule:
             for d, _ in self._periods
         ]
         self._bill_cycles = bill_cycles
+        self._published = published or None
+        # (index of the entered set, closing read date) -> rates with published values
+        self._with_published: dict[tuple[int, date], Rates] = {}
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> RateSchedule:
@@ -120,11 +125,17 @@ class RateSchedule:
     def with_rates(self, effective_from: date, rates: Rates) -> RateSchedule:
         """A copy with `rates` from `effective_from` until the next later set."""
         kept = [(d, r) for d, r in self._periods if d != effective_from]
-        return RateSchedule([*kept, (effective_from, rates)], self._bill_cycles)
+        return RateSchedule(
+            [*kept, (effective_from, rates)], self._bill_cycles, self._published
+        )
 
     def with_bill_cycles(self, bill_cycles: BillingCycles | None) -> RateSchedule:
         """A copy whose cycles follow a meter's bills, unless the rates name a day."""
-        return RateSchedule(self._periods, bill_cycles)
+        return RateSchedule(self._periods, bill_cycles, self._published)
+
+    def with_published(self, published: PublishedRates | None) -> RateSchedule:
+        """A copy where rates LUS publishes replace the entered ones they cover."""
+        return RateSchedule(self._periods, self._bill_cycles, published)
 
     @property
     def periods(self) -> list[tuple[date | None, Rates]]:
@@ -147,11 +158,30 @@ class RateSchedule:
         return self._bill_cycles or BillingCycles()
 
     def at(self, when: datetime) -> Rates:
-        """The rates in effect at `when`."""
-        for start, (_, rates) in zip(reversed(self._starts), reversed(self._periods)):
+        """The rates in effect at `when`.
+
+        With published rates, each one LUS had published by the meter reading
+        that closes `when`'s bill period replaces the entered value, as on the bill.
+        """
+        index = self._entered_index(when)
+        rates = self._periods[index][1]
+        if not self._published:
+            return rates
+        _, end = cycle_bounds(when, self.cycles)
+        read = (end - timedelta(seconds=1)).astimezone(SITE_TZ).date()
+        key = (index, read)
+        if key not in self._with_published:
+            overrides = self._published.overrides(read)
+            self._with_published[key] = replace(rates, **overrides) if overrides else rates
+        return self._with_published[key]
+
+    def _entered_index(self, when: datetime) -> int:
+        """Index of the entered set of rates in effect at `when`."""
+        for index in range(len(self._periods) - 1, -1, -1):
+            start = self._starts[index]
             if start is None or start <= when:
-                return rates
-        return self._periods[0][1]
+                return index
+        return 0
 
 
 def as_schedule(rates: Rates | RateSchedule) -> RateSchedule:

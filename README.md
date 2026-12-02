@@ -126,6 +126,33 @@ usage isn't touched. Hours before the earliest dated set use the original,
 undated rates (the October 2026 bill unless you changed them), so backfilled
 history before your first bill entry is only approximate.
 
+**Rates from lus.org (optional):** turn on **Use the rates LUS publishes on
+lus.org** on the rates form, and pick whether your service is inside Lafayette
+city limits or outside. Once a day the integration reads LUS's rate schedule
+PDFs from lus.org:
+
+| Schedule | Replaces |
+|---|---|
+| Monthly electric fuel charge | Fuel adjustment |
+| Residential electric service | Electric customer charge and energy rate |
+| Residential water service | Water tier-1 and tier-2 rates, and the customer charge for a ¾-inch or smaller meter |
+| Residential wastewater service | Wastewater rate and customer charge |
+
+LUS dates each schedule by meter reading ("beginning with meter readings dated
+December 1" for the fuel charge, "effective with the November billing cycle"
+for the others), so a published rate applies to every bill whose closing meter
+reading is on or after its date, for that bill's whole period, as on the bill.
+Older published values are kept as new ones arrive, so past bills stay priced
+at their own rates; bills before the oldest one read use what you entered.
+When something new is published, stored costs from the first bill it applies
+to are recalculated.
+
+The tier-1 limit, state fee, summer months, billing day and garbage charge
+(set by Lafayette Consolidated Government, not LUS) still come from the form.
+If lus.org can't be reached or a document no longer reads as expected (a value
+outside a plausible range counts), the integration logs a warning and keeps
+the last rates it read. Turn the option off to go back to the entered rates.
+
 **Upgrading from 0.4.0:** sets of rates still holding 0.4.0's guessed summer
 months (May–October) move to April–November, and every stored cost is
 recalculated on the first update under the corrected water and wastewater
@@ -176,7 +203,7 @@ It prompts for the username and password (or reads `LUS_USERNAME` /
 ## Development
 
 ```bash
-.venv/bin/pip install homeassistant pytest pytest-asyncio
+.venv/bin/pip install homeassistant pytest pytest-asyncio pdfplumber
 .venv/bin/python -m pytest
 ```
 

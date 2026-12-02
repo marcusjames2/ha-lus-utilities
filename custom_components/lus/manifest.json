@@ -8,6 +8,6 @@
   "issue_tracker": "https://github.com/marcusjames2/ha-lus-utilities/issues",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "requirements": [],
-  "version": "0.8.0"
+  "requirements": ["pdfplumber==0.11.10"],
+  "version": "0.9.0"
 }
